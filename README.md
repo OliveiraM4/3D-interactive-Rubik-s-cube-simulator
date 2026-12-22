@@ -28,8 +28,11 @@ Next, I switched to Tkinter desktop GUI because I noticed MatLab wasnt the right
 Onto the longest/hardest part of the build, the cube solving feature.
 If you haven't noticed by now Rubik's cubes are Liner algebra, here's how : 
 * **Cubelets as 3D Vectors:** Picture the middle of the cube as point (0, 0, 0). each cubie gets an integer position (x, y, z). The number of nonzero coordinates gives its type: `1` for a center, `2` for an edge, `3` for a corner.![Cubies as 3D vectors](cubie-vectors.svg)
-* **Every sticker are direction vectors :** Each sticker points like an arrow: up, down, left, right, front or back. Each face direction maps directly to a unit basis vector ($\pm \mathbf{e}_x, \pm \mathbf{e}_y, \pm \mathbf{e}_z$).![Face normals as basis vectors](face-normals.svg)
-* **Moves as Matrix Multiplications:** Every 90° face turn is simply a 3D rotation matrix around an axis. Selecting a layer boils down to checking coordinates along the turn's axis (a dot product), and turning the layer multiplies each selected cubie's position and sticker vectors by an exact integer rotation matrix in $SO(3, \mathbb{Z})$—guaranteeing zero floating-point drift no matter how many turns you make.![U turn as a rotation matrix](layer-rotation.svg)
+  
+* **Every sticker are direction vectors :** Each sticker points like an arrow: up, down, left, right, front or back. So each direction has a fixed home color.
+ ($\pm \mathbf{e}_x, \pm \mathbf{e}_y, \pm \mathbf{e}_z$).![Face normals as basis vectors](face-normals.svg)
+
+* **Moves as Matrix Multiplications:** Every 90° face turn is simply a 3D rotation matrix around an axis. The program then multiplies those positions and sticker normals by a 3×3 matrix that rotates them 90° $SO(3, \mathbb{Z})$.![U turn as a rotation matrix](layer-rotation.svg)
 
 So a cube is solved when every cubie's rotated sticker directions match their home face orientations. With that in mind it was now my turn to have a crack at solving it.
 While building the solver, I first tried solving the cube from scratch using **exact 3D math and `if/else` statments ** through the **Layer-by-Layer (LBL) macros** method (Cross → Bottom Corners → Middle Edges → Top Cross → OLL → PLL). I managed to solve it, but it wasnt effective, it took on average around **120-145 moves ** to solve a random scramble.
