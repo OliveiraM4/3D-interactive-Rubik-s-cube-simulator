@@ -27,8 +27,7 @@ Next, I switched to Tkinter desktop GUI because I noticed MatLab wasnt the right
 
 Onto the longest/hardest part of the build, the cube solving feature.
 If you haven't noticed by now Rubik's cubes are Liner algebra, here's how : 
-* **Cubelets as 3D Vectors:** Placing the origin at the fixed center core gives every cubie a 3D coordinate vector with integer entries (such as $\{-1, 0, 1\}^3$ or $\{-2, 0, +2\}^3$ in our engine). Taking the Manhattan norm of a cubie's position vector even classifies its type automatically `1` for centers, `2` for edges, and `3` for corners.
-![Cubies as 3D vectors](docs/cubie-vectors.svg)
+* **Cubelets as 3D Vectors:** Placing the origin at the fixed center core gives every cubie a 3D coordinate vector with integer entries (such as $\{-1, 0, 1\}^3$ or $\{-2, 0, +2\}^3$ in our engine). Taking the Manhattan norm of a cubie's position vector even classifies its type automatically `1` for centers, `2` for edges, and `3` for corners.![Cubies as 3D vectors](cubie-vectors.svg)
 * **Colors & Sticker Normals as Basis Vectors:** Because the six center pieces never leave their axes, each face direction maps directly to a unit basis vector ($\pm \mathbf{e}_x, \pm \mathbf{e}_y, \pm \mathbf{e}_z$).
 ![Face normals as basis vectors](docs/face-normals.svg)
 * **Moves as Matrix Multiplications:** Every 90° face turn is simply a 3D rotation matrix around an axis. Selecting a layer boils down to checking coordinates along the turn's axis (a dot product), and turning the layer multiplies each selected cubie's position and sticker vectors by an exact integer rotation matrix in $SO(3, \mathbb{Z})$—guaranteeing zero floating-point drift no matter how many turns you make.
