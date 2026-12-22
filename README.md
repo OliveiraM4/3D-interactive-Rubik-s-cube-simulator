@@ -28,10 +28,8 @@ Next, I switched to Tkinter desktop GUI because I noticed MatLab wasnt the right
 Onto the longest/hardest part of the build, the cube solving feature.
 If you haven't noticed by now Rubik's cubes are Liner algebra, here's how : 
 * **Cubelets as 3D Vectors:** Picture the middle of the cube as point (0, 0, 0). each cubie gets an integer position (x, y, z). The number of nonzero coordinates gives its type: `1` for a center, `2` for an edge, `3` for a corner.![Cubies as 3D vectors](cubie-vectors.svg)
-  
 * **Every sticker are direction vectors :** Each sticker points like an arrow: up, down, left, right, front or back. So each direction has a fixed home color.
  ($\pm \mathbf{e}_x, \pm \mathbf{e}_y, \pm \mathbf{e}_z$).![Face normals as basis vectors](face-normals.svg)
-
 * **Moves as Matrix Multiplications:** Every 90° face turn is simply a 3D rotation matrix around an axis. The program then multiplies those positions and sticker normals by a 3×3 matrix that rotates them 90° $SO(3, \mathbb{Z})$.![U turn as a rotation matrix](layer-rotation.svg)
 
 So a cube is solved when every cubie's rotated sticker directions match their home face orientations. With that in mind it was now my turn to have a crack at solving it.
