@@ -1,0 +1,1342 @@
+import itertools
+import math
+import random
+import re
+import time
+import tkinter as tk
+from collections import deque
+from tkinter import messagebox, ttk
+
+import numpy as np
+
+# ============================================================
+# Constants & Styling
+# ============================================================
+COLOR_INFO = [
+    ("White (U)",  "#FFFFFF", "W"),
+    ("Yellow (D)", "#FFD500", "Y"),
+    ("Green (F)",  "#009B48", "G"),
+    ("Blue (B)",   "#0046AD", "B"),
+    ("Orange (L)", "#FF5800", "O"),
+    ("Red (R)",    "#B71234", "R"),
+]
+
+# Face definitions: (axis_idx, sign, default_color_id)
+# Coordinate system: +X=Right, +Y=Up, +Z=Front
+FACE_DEFS = {
+    "U": (1,  1, 0),
+    "D": (1, -1, 1),
+    "F": (2,  1, 2),
+    "B": (2, -1, 3),
+    "L": (0, -1, 4),
+    "R": (0,  1, 5),
+}
+
+SIDE_FACES = ["F", "R", "B", "L"]
+SIDE_NORMALS = [
+    (0, 0,  1),  # F
+    (1, 0,  0),  # R
+    (0, 0, -1),  # B
+    (-1, 0, 0),  # L
+]
+
+ANIMATION_DURATION = 0.11  # Fixed Fast speed (seconds per turn)
+
+
+# ============================================================
+# 3D Math Helpers
+# ============================================================
+def rot_matrix(axis_idx, angle):
+    """3x3 right-handed rotation matrix around X(0), Y(1), or Z(2)."""
+    c, s = math.cos(angle), math.sin(angle)
+    if axis_idx == 0:
+        return np.array([[1.0, 0.0, 0.0], [0.0, c, -s], [0.0, s, c]], dtype=np.float64)
+    if axis_idx == 1:
+        return np.array([[c, 0.0, s], [0.0, 1.0, 0.0], [-s, 0.0, c]], dtype=np.float64)
+    return np.array([[c, -s, 0.0], [s, c, 0.0], [0.0, 0.0, 1.0]], dtype=np.float64)
+
+
+def rotate_int_vec_90(vec, axis_idx, steps_ccw):
+    """Exact integer 90-degree rotation around +X, +Y, or +Z."""
+    x, y, z = vec
+    for _ in range(steps_ccw % 4):
+        if axis_idx == 0:
+            x, y, z = x, -z, y
+        elif axis_idx == 1:
+            x, y, z = z, y, -x
+        else:
+            x, y, z = -y, x, z
+    return (x, y, z)
+
+
+def orthonormalize(mat):
+    """Keeps the 3x3 view rotation matrix drift-free."""
+    u, _, vt = np.linalg.svd(mat)
+    return u @ vt
+
+
+def shade_hex(hex_color, factor):
+    """Applies subtle directional lighting to a hex color."""
+    r = max(0, min(255, int(int(hex_color[1:3], 16) * factor)))
+    g = max(0, min(255, int(int(hex_color[3:5], 16) * factor)))
+    b = max(0, min(255, int(int(hex_color[5:7], 16) * factor)))
+    return f"#{r:02x}{g:02x}{b:02x}"
+
+
+def point_in_convex_quad(px, py, pts):
+    """Returns True if 2D point (px, py) lies inside convex quad pts=[(x,y),...]."""
+    sign = 0
+    for i in range(4):
+        x1, y1 = pts[i]
+        x2, y2 = pts[(i + 1) % 4]
+        cross = (x2 - x1) * (py - y1) - (y2 - y1) * (px - x1)
+        if abs(cross) < 1e-9:
+            continue
+        cur = 1 if cross > 0 else -1
+        if sign == 0:
+            sign = cur
+        elif sign != cur:
+            return False
+    return True
+
+
+def circle_intersections(c1, r1, c2, r2):
+    """Returns the two intersection points (p_plus, p_minus) of two 2D circles."""
+    x1, y1 = c1
+    x2, y2 = c2
+    dx, dy = x2 - x1, y2 - y1
+    d = math.hypot(dx, dy)
+    if d < 1e-9:
+        return (x1, y1), (x1, y1)
+    a = (r1 * r1 - r2 * r2 + d * d) / (2.0 * d)
+    h = math.sqrt(max(0.0, r1 * r1 - a * a))
+    xm = x1 + a * dx / d
+    ym = y1 + a * dy / d
+    rx = -dy * (h / d)
+    ry = dx * (h / d)
+    return (xm + rx, ym + ry), (xm - rx, ym - ry)
+
+
+# ============================================================
+# 3x3 Rubik's Cube Engine (Exact Integer Cubie Model)
+# ============================================================
+class Move:
+    """Represents a single slice/layer turn on a 3x3 cube."""
+    def __init__(self, axis_idx, layers, steps_ccw, notation):
+        self.axis_idx = axis_idx
+        self.layers = frozenset(layers)
+        self.steps_ccw = steps_ccw  # +1 (+90 deg), -1 (-90 deg), +2 (180 deg)
+        self.notation = notation
+
+    @property
+    def angle(self):
+        return self.steps_ccw * (math.pi / 2.0)
+
+    def inverse(self):
+        inv_steps = 2 if abs(self.steps_ccw) == 2 else -self.steps_ccw
+        if self.notation.endswith("2"):
+            inv_not = self.notation
+        elif self.notation.endswith("'"):
+            inv_not = self.notation[:-1]
+        else:
+            inv_not = self.notation + "'"
+        return Move(self.axis_idx, self.layers, inv_steps, inv_not)
+
+
+class Cubie:
+    def __init__(self, pos, stickers):
+        # pos: doubled integer coordinates in {-2, 0, +2}
+        self.pos = pos
+        # stickers: dict[normal_tuple, color_id]
+        self.stickers = stickers
+
+
+class Cube3x3:
+    def __init__(self):
+        self.n = 3
+        self.cubies = []
+        self.reset()
+
+    def reset(self):
+        self.cubies = []
+        coords = (-2, 0, 2)
+        for gx in coords:
+            for gy in coords:
+                for gz in coords:
+                    if gx == 0 and gy == 0 and gz == 0:
+                        continue  # Skip hidden core
+                    stickers = {}
+                    if gy == 2:
+                        stickers[(0, 1, 0)] = 0   # U White
+                    if gy == -2:
+                        stickers[(0, -1, 0)] = 1  # D Yellow
+                    if gz == 2:
+                        stickers[(0, 0, 1)] = 2   # F Green
+                    if gz == -2:
+                        stickers[(0, 0, -1)] = 3  # B Blue
+                    if gx == -2:
+                        stickers[(-1, 0, 0)] = 4  # L Orange
+                    if gx == 2:
+                        stickers[(1, 0, 0)] = 5   # R Red
+                    self.cubies.append(Cubie((gx, gy, gz), stickers))
+
+    def copy(self):
+        clone = Cube3x3.__new__(Cube3x3)
+        clone.n = 3
+        clone.cubies = [Cubie(c.pos, dict(c.stickers)) for c in self.cubies]
+        return clone
+
+    def apply_move(self, move: Move):
+        for c in self.cubies:
+            if c.pos[move.axis_idx] in move.layers:
+                c.pos = rotate_int_vec_90(c.pos, move.axis_idx, move.steps_ccw)
+                c.stickers = {
+                    rotate_int_vec_90(norm, move.axis_idx, move.steps_ccw): col
+                    for norm, col in c.stickers.items()
+                }
+
+    def rotate_whole(self, axis_idx, steps_ccw):
+        """Rotates the entire cube in 3D space (used for color-neutral solving)."""
+        for c in self.cubies:
+            c.pos = rotate_int_vec_90(c.pos, axis_idx, steps_ccw)
+            c.stickers = {
+                rotate_int_vec_90(norm, axis_idx, steps_ccw): col
+                for norm, col in c.stickers.items()
+            }
+
+    def is_solved(self):
+        face_colors = {}
+        for c in self.cubies:
+            for norm, col in c.stickers.items():
+                if norm not in face_colors:
+                    face_colors[norm] = col
+                elif face_colors[norm] != col:
+                    return False
+        return True
+
+
+# ============================================================
+# Notation Parsing & Commuting-Face Simplification
+# ============================================================
+MOVE_TOKEN_RE = re.compile(r"^([URFDLBurfdlbMES])(w?)(2'|'2|2|'|)$")
+
+
+def parse_single_move(token):
+    """Parses standard 3x3 notation: R, U', F2, r, Fw, M, E, S."""
+    m = MOVE_TOKEN_RE.match(token.strip())
+    if not m:
+        raise ValueError(f"Unrecognized 3x3 move '{token}'")
+
+    letter, w_flag, mod = m.groups()
+    upper = letter.upper()
+
+    if "2" in mod:
+        cw_turns, suffix = 2, "2"
+    elif "'" in mod:
+        cw_turns, suffix = -1, "'"
+    else:
+        cw_turns, suffix = 1, ""
+
+    if upper in ("M", "E", "S"):
+        ref_face = {"M": "L", "E": "D", "S": "F"}[upper]
+        axis_idx, sign, _ = FACE_DEFS[ref_face]
+        steps_ccw = 2 if cw_turns == 2 else (-sign * cw_turns)
+        return Move(axis_idx, [0], steps_ccw, upper + suffix)
+
+    is_wide = bool(w_flag) or letter.islower()
+    axis_idx, sign, _ = FACE_DEFS[upper]
+    layers = [sign * 2, 0] if is_wide else [sign * 2]
+    notation = f"{upper}w{suffix}" if is_wide else f"{upper}{suffix}"
+    steps_ccw = 2 if cw_turns == 2 else (-sign * cw_turns)
+    return Move(axis_idx, layers, steps_ccw, notation)
+
+
+def parse_move_sequence(text):
+    tokens = [t for t in re.split(r"[\s,]+", text.strip()) if t]
+    return [parse_single_move(t) for t in tokens]
+
+
+def layer_move_from_drag(axis_idx, coord, steps_ccw):
+    """Builds a properly-notated 3x3 Move object from an axis, layer coord, and steps."""
+    if coord > 0:
+        face, sign = {0: "R", 1: "U", 2: "F"}[axis_idx], 1
+    elif coord < 0:
+        face, sign = {0: "L", 1: "D", 2: "B"}[axis_idx], -1
+    else:
+        face = {0: "M", 1: "E", 2: "S"}[axis_idx]
+        sign = {0: -1, 1: -1, 2: 1}[axis_idx]
+
+    if abs(steps_ccw) == 2:
+        suffix = "2"
+        norm_steps = 2
+    else:
+        cw_turns = -sign * steps_ccw
+        suffix = "" if cw_turns == 1 else "'"
+        norm_steps = steps_ccw
+    return Move(axis_idx, [coord], norm_steps, face + suffix)
+
+
+def conjugate_move(mv: Move, rot_axis, rot_steps_ccw):
+    """Maps a single-layer move back through a whole-cube rotation (axis, steps)."""
+    a = [0, 0, 0]
+    a[mv.axis_idx] = 1
+    a_rot = rotate_int_vec_90(tuple(a), rot_axis, rot_steps_ccw)
+    new_axis = 0 if a_rot[0] != 0 else (1 if a_rot[1] != 0 else 2)
+    sign = a_rot[new_axis]
+    new_coord = sign * next(iter(mv.layers))
+    new_steps = 2 if abs(mv.steps_ccw) == 2 else (sign * mv.steps_ccw)
+    return layer_move_from_drag(new_axis, new_coord, new_steps)
+
+
+def simplify_moves(moves):
+    """
+    Upgrade #3: Commuting-Face Simplifier.
+    Groups consecutive moves on the same axis (e.g. U & D, R & L, F & B) so
+    opposite-face turns commute and cancel (e.g. U D U' -> D).
+    """
+    cur = list(moves)
+    while True:
+        out = []
+        i = 0
+        n = len(cur)
+        while i < n:
+            ax = cur[i].axis_idx
+            # Collect maximal run of moves sharing the same rotation axis
+            j = i
+            layer_totals = {}
+            while j < n and cur[j].axis_idx == ax:
+                ly = cur[j].layers
+                layer_totals[ly] = (layer_totals.get(ly, 0) + cur[j].steps_ccw) % 4
+                j += 1
+
+            # Emit non-zero reduced moves in canonical layer order
+            for ly in sorted(layer_totals.keys(), key=lambda s: (len(s), min(s))):
+                total = layer_totals[ly]
+                if total == 0:
+                    continue
+                new_steps = -1 if total == 3 else total
+                if len(ly) == 1:
+                    out.append(layer_move_from_drag(ax, next(iter(ly)), new_steps))
+                else:
+                    # Fallback for wide moves
+                    rep = next(m for m in cur[i:j] if m.layers == ly)
+                    base = rep.notation.rstrip("'2")
+                    base_mv = parse_single_move(base)
+                    suf = "2" if new_steps == 2 else ("" if new_steps == base_mv.steps_ccw else "'")
+                    out.append(Move(ax, ly, new_steps, base + suf))
+            i = j
+
+        if len(out) == len(cur):
+            return out
+        cur = out
+
+
+def generate_scramble(length=20):
+    """Generates a valid random 20-move 3x3 scramble."""
+    faces = ["U", "D", "F", "B", "L", "R"]
+    mods = ["", "'", "2"]
+    moves = []
+    last_axis = -1
+    for _ in range(length):
+        f = random.choice([fc for fc in faces if FACE_DEFS[fc][0] != last_axis])
+        last_axis = FACE_DEFS[f][0]
+        moves.append(parse_single_move(f + random.choice(mods)))
+    return moves
+
+
+# ============================================================
+# Optimized Layer-by-Layer (LBL) Macros Solver
+# ============================================================
+class LayerByLayerSolver:
+    """
+    Optimized 7-stage Layer-by-Layer solver with:
+      - 24-order bottom cross search
+      - Direct 3-case bottom corner inserts (R U R', F' U' F, R U2 R' U' R U R')
+      - Middle layer inserts
+      - Top cross (F R U R' U' F')
+      - Sune + Anti-Sune OLL
+      - Headlights corner PLL
+      - Ua-Perm + Ub-Perm edge PLL
+    """
+
+    def __init__(self, cube: Cube3x3):
+        self.c = cube.copy()
+        self.moves = []
+
+        self.cU = self._cubie_at((0, 2, 0)).stickers[(0, 1, 0)]
+        self.cD = self._cubie_at((0, -2, 0)).stickers[(0, -1, 0)]
+        self.side_colors = [
+            self._cubie_at((2 * nx, 0, 2 * nz)).stickers[(nx, 0, nz)]
+            for (nx, _, nz) in SIDE_NORMALS
+        ]
+
+    # --- Low-level helpers ---
+    def _cubie_at(self, pos, cube_obj=None):
+        target = self.c if cube_obj is None else cube_obj
+        for cubie in target.cubies:
+            if cubie.pos == pos:
+                return cubie
+        raise RuntimeError(f"No cubie found at {pos}")
+
+    def _find_piece(self, target_colors, cube_obj=None):
+        target = self.c if cube_obj is None else cube_obj
+        tset = set(target_colors)
+        for cubie in target.cubies:
+            if len(cubie.stickers) == len(tset) and set(cubie.stickers.values()) == tset:
+                return cubie
+        raise RuntimeError(f"Piece with colors {target_colors} not found.")
+
+    @staticmethod
+    def _parse_relative(alg_str, rot=0):
+        rel_map = {
+            "F": SIDE_FACES[rot % 4],
+            "R": SIDE_FACES[(rot + 1) % 4],
+            "B": SIDE_FACES[(rot + 2) % 4],
+            "L": SIDE_FACES[(rot + 3) % 4],
+            "U": "U",
+            "D": "D",
+        }
+        return [parse_single_move(rel_map[tok[0]] + tok[1:]) for tok in alg_str.split()]
+
+    def _do(self, alg_str, rot=0):
+        for mv in self._parse_relative(alg_str, rot):
+            self.c.apply_move(mv)
+            self.moves.append(mv)
+
+    @staticmethod
+    def _pos_edge(y, rot):
+        nx, _, nz = SIDE_NORMALS[rot % 4]
+        return (2 * nx, y, 2 * nz)
+
+    @staticmethod
+    def _pos_corner(y, rot_a, rot_b):
+        ax, _, az = SIDE_NORMALS[rot_a % 4]
+        bx, _, bz = SIDE_NORMALS[rot_b % 4]
+        return (2 * (ax + bx), y, 2 * (az + bz))
+
+    # --- Stage 1: Upgrade #4 — 24-Order Bottom Cross Search ---
+    def _solve_bottom_cross(self):
+        best_moves = None
+        best_cube = None
+
+        for order in itertools.permutations(range(4)):
+            sim = self.c.copy()
+            sim_moves = []
+
+            def sim_do(alg_str, rot=0):
+                for mv in self._parse_relative(alg_str, rot):
+                    sim.apply_move(mv)
+                    sim_moves.append(mv)
+
+            for rot in order:
+                target_col = self.side_colors[rot]
+                target_pos = self._pos_edge(-2, rot)
+                edge = self._find_piece((self.cD, target_col), cube_obj=sim)
+
+                if edge.pos == target_pos and edge.stickers.get((0, -1, 0)) == self.cD:
+                    continue
+
+                if edge.pos[1] == -2:
+                    for s in range(4):
+                        if edge.pos == self._pos_edge(-2, s):
+                            sim_do("F2", rot=s)
+                            break
+                elif edge.pos[1] == 0:
+                    for s in range(4):
+                        if edge.pos == self._pos_corner(0, s, s + 1):
+                            sim_do("R U R'", rot=s)
+                            break
+
+                uf_pos = self._pos_edge(2, rot)
+                for _ in range(4):
+                    if edge.pos == uf_pos:
+                        break
+                    sim_do("U")
+
+                if edge.stickers.get((0, 1, 0)) == self.cD:
+                    sim_do("F2", rot=rot)
+                else:
+                    sim_do("U' R' F R", rot=rot)
+
+            reduced = simplify_moves(sim_moves)
+            if best_moves is None or len(reduced) < len(best_moves):
+                best_moves = reduced
+                best_cube = sim
+
+        self.c = best_cube
+        self.moves.extend(best_moves)
+
+    # --- Stage 2: Upgrade #1 — Direct 3-Case Bottom Corner Inserts ---
+    def _solve_bottom_corners(self):
+        for rot in range(4):
+            c_front = self.side_colors[rot]
+            c_right = self.side_colors[(rot + 1) % 4]
+            target_pos = self._pos_corner(-2, rot, rot + 1)
+            corner = self._find_piece((self.cD, c_front, c_right))
+
+            if corner.pos == target_pos and corner.stickers.get((0, -1, 0)) == self.cD:
+                continue
+
+            # Eject from D layer with 3-move R U R'
+            if corner.pos[1] == -2:
+                for s in range(4):
+                    if corner.pos == self._pos_corner(-2, s, s + 1):
+                        self._do("R U R'", rot=s)
+                        break
+
+            # Align directly above target slot (UFR)
+            ufr_pos = self._pos_corner(2, rot, rot + 1)
+            for _ in range(4):
+                if corner.pos == ufr_pos:
+                    break
+                self._do("U")
+
+            # Direct orientation-specific insert (3 to 7 moves instead of up to 20)
+            right_norm = SIDE_NORMALS[(rot + 1) % 4]
+            front_norm = SIDE_NORMALS[rot % 4]
+            if corner.stickers.get(right_norm) == self.cD:
+                self._do("R U R'", rot=rot)
+            elif corner.stickers.get(front_norm) == self.cD:
+                self._do("F' U' F", rot=rot)
+            else:
+                self._do("R U2 R' U' R U R'", rot=rot)
+
+    # --- Stage 3: Middle Layer Edges ---
+    def _solve_middle_edges(self):
+        for rot in range(4):
+            c_front = self.side_colors[rot]
+            c_right = self.side_colors[(rot + 1) % 4]
+            target_pos = self._pos_corner(0, rot, rot + 1)
+            front_norm = SIDE_NORMALS[rot]
+            edge = self._find_piece((c_front, c_right))
+
+            if edge.pos == target_pos and edge.stickers.get(front_norm) == c_front:
+                continue
+
+            if edge.pos[1] == 0:
+                for s in range(4):
+                    if edge.pos == self._pos_corner(0, s, s + 1):
+                        self._do("U R U' R' U' F' U F", rot=s)
+                        break
+
+            side_col = next(col for norm, col in edge.stickers.items() if norm != (0, 1, 0))
+            if side_col == c_front:
+                uf_pos = self._pos_edge(2, rot)
+                for _ in range(4):
+                    if edge.pos == uf_pos:
+                        break
+                    self._do("U")
+                self._do("U R U' R' U' F' U F", rot=rot)
+            else:
+                ur_pos = self._pos_edge(2, rot + 1)
+                for _ in range(4):
+                    if edge.pos == ur_pos:
+                        break
+                    self._do("U")
+                self._do("U' L' U L U F U' F'", rot=rot + 1)
+
+    # --- Stage 4: Top Cross (Orient U Edges) ---
+    def _solve_top_cross(self):
+        for _ in range(4):
+            good = [
+                r for r in range(4)
+                if self._cubie_at(self._pos_edge(2, r)).stickers.get((0, 1, 0)) == self.cU
+            ]
+            if len(good) == 4:
+                return
+            if len(good) == 0:
+                self._do("F R U R' U' F'", rot=0)
+            elif len(good) == 2:
+                if (good[1] - good[0]) % 2 == 0:
+                    if 0 in good:
+                        self._do("U")
+                    self._do("F R U R' U' F'", rot=0)
+                else:
+                    for _ in range(4):
+                        b_ok = self._cubie_at(self._pos_edge(2, 2)).stickers.get((0, 1, 0)) == self.cU
+                        l_ok = self._cubie_at(self._pos_edge(2, 3)).stickers.get((0, 1, 0)) == self.cU
+                        if b_ok and l_ok:
+                            break
+                        self._do("U")
+                    self._do("F R U R' U' F'", rot=0)
+
+    # --- Stage 5: Upgrade #2a — Sune + Anti-Sune Top Corner Orientation ---
+    def _orient_top_corners(self):
+        ufl_pos = self._pos_corner(2, 0, 3)
+        ufr_pos = self._pos_corner(2, 0, 1)
+
+        for _ in range(8):
+            oriented = [
+                r for r in range(4)
+                if self._cubie_at(self._pos_corner(2, r, r + 1)).stickers.get((0, 1, 0)) == self.cU
+            ]
+            cnt = len(oriented)
+            if cnt == 4:
+                return
+            if cnt == 1:
+                for _ in range(4):
+                    if self._cubie_at(ufl_pos).stickers.get((0, 1, 0)) == self.cU:
+                        break
+                    self._do("U")
+                # Check if Sune solves in 1 shot; otherwise use Anti-Sune
+                if self._cubie_at(ufr_pos).stickers.get(SIDE_NORMALS[0]) == self.cU:
+                    self._do("R U R' U R U2 R'", rot=0)
+                else:
+                    self._do("U' R U2 R' U' R U' R'", rot=0)
+            elif cnt == 0:
+                for _ in range(4):
+                    if self._cubie_at(ufl_pos).stickers.get(SIDE_NORMALS[3]) == self.cU:
+                        break
+                    self._do("U")
+                self._do("R U R' U R U2 R'", rot=0)
+            elif cnt == 2:
+                for _ in range(4):
+                    if self._cubie_at(ufl_pos).stickers.get(SIDE_NORMALS[0]) == self.cU:
+                        break
+                    self._do("U")
+                self._do("R U R' U R U2 R'", rot=0)
+
+    # --- Stage 6: Permute Top Corners (Headlights) ---
+    def _permute_top_corners(self):
+        def has_headlights(face_idx):
+            norm = SIDE_NORMALS[face_idx % 4]
+            c1 = self._cubie_at(self._pos_corner(2, face_idx, face_idx - 1))
+            c2 = self._cubie_at(self._pos_corner(2, face_idx, face_idx + 1))
+            return c1.stickers[norm] == c2.stickers[norm]
+
+        for _ in range(3):
+            hl = [f for f in range(4) if has_headlights(f)]
+            if len(hl) == 4:
+                break
+            rot = (hl[0] + 2) % 4 if hl else 0
+            self._do("R' F R' B2 R F' R' B2 R2", rot=rot)
+
+        ufr_pos = self._pos_corner(2, 0, 1)
+        for _ in range(4):
+            if self._cubie_at(ufr_pos).stickers[SIDE_NORMALS[0]] == self.side_colors[0]:
+                break
+            self._do("U")
+
+    # --- Stage 7: Upgrade #2b — Ua-Perm + Ub-Perm Top Edge Permutation ---
+    def _permute_top_edges(self):
+        ua_perm = "R U' R U R U R U' R' U' R2"
+        ub_perm = "R2 U R U R' U' R' U' R' U R'"
+
+        for _ in range(4):
+            solved_edges = [
+                r for r in range(4)
+                if self._cubie_at(self._pos_edge(2, r)).stickers[SIDE_NORMALS[r]] == self.side_colors[r]
+            ]
+            if len(solved_edges) == 4:
+                return
+            if solved_edges:
+                rot = (solved_edges[0] + 2) % 4
+                # Pick whichever 3-cycle (Ua or Ub) finishes immediately
+                test = self.c.copy()
+                for mv in self._parse_relative(ua_perm, rot):
+                    test.apply_move(mv)
+                if test.is_solved():
+                    self._do(ua_perm, rot=rot)
+                else:
+                    self._do(ub_perm, rot=rot)
+            else:
+                self._do(ua_perm, rot=0)
+
+    def solve(self):
+        if self.c.is_solved():
+            return []
+        self._solve_bottom_cross()
+        self._solve_bottom_corners()
+        self._solve_middle_edges()
+        self._solve_top_cross()
+        self._orient_top_corners()
+        self._permute_top_corners()
+        self._permute_top_edges()
+
+        if not self.c.is_solved():
+            raise RuntimeError("Layer-by-Layer solver could not complete this cube state.")
+        return simplify_moves(self.moves)
+
+
+# --- Upgrade #5: Color-Neutral Wrapper (Tests All 6 Starting Faces) ---
+ORIENTATIONS = [
+    ("D (Yellow)", None, 0),   # Identity
+    ("U (White)",  0,    2),   # Flip upside down (X2)
+    ("F (Green)",  0,    1),   # Bring F to D
+    ("B (Blue)",   0,   -1),   # Bring B to D
+    ("L (Orange)", 2,    1),   # Bring L to D
+    ("R (Red)",    2,   -1),   # Bring R to D
+]
+
+
+def solve_cube(cube: Cube3x3):
+    """Runs the upgraded LBL solver from all 6 faces and returns the shortest solution."""
+    if cube.is_solved():
+        return [], "Cube is already solved!"
+
+    best_moves = None
+    best_face = ""
+
+    for face_label, rot_ax, rot_steps in ORIENTATIONS:
+        trial = cube.copy()
+        if rot_ax is not None:
+            trial.rotate_whole(rot_ax, rot_steps)
+
+        sol = LayerByLayerSolver(trial).solve()
+        if rot_ax is not None:
+            inv_steps = 2 if abs(rot_steps) == 2 else -rot_steps
+            sol = [conjugate_move(m, rot_ax, inv_steps) for m in sol]
+        sol = simplify_moves(sol)
+
+        if best_moves is None or len(sol) < len(best_moves):
+            best_moves = sol
+            best_face = face_label
+
+    return best_moves, f"Optimized Color-Neutral LBL ({len(best_moves)} moves, base {best_face})"
+
+
+# ============================================================
+# Interactive 3D Tkinter Application (3x3 Only, Fast Speed)
+# ============================================================
+class CubeSolverApp:
+    def __init__(self, root):
+        self.root = root
+        self.root.title("3D Interactive 3x3 Rubik's Cube Simulator & Optimized LBL Solver")
+        self.root.geometry("1120x720")
+        self.root.minsize(900, 620)
+        self.root.configure(bg="#181A20")
+
+        # Cube state
+        self.cube = Cube3x3()
+        self.history = []
+        self.redo_stack = []
+        self.last_move = None
+
+        # Camera / 3D View state
+        self.view_rot = self._default_view_rot()
+        self.zoom = 1.0
+        self.light_dir = np.array([-0.28, 0.52, 0.81], dtype=np.float64)
+        self.light_dir /= np.linalg.norm(self.light_dir)
+
+        # Animation state
+        self.anim_queue = deque()
+        self.current_anim = None
+        self.last_frame_ms = None
+
+        # Interaction state
+        self.rendered_stickers = []
+        self.drag_mode = None
+        self.drag_start = (0, 0)
+        self.drag_last = (0, 0)
+        self.drag_cubie = None
+        self.drag_normal = None
+
+        # Solver playback state
+        self.solution_moves = []
+        self.solution_idx = 0
+        self.is_playing_solution = False
+        self.play_after_id = None
+
+        self.status_var = tk.StringVar(
+            value="Drag faces to twist layers • Drag outside to rotate 3D view • Scroll to zoom"
+        )
+
+        self._build_ui()
+        self._bind_events()
+        self._tick()
+
+    @staticmethod
+    def _default_view_rot():
+        return rot_matrix(0, math.radians(26)) @ rot_matrix(1, math.radians(-36))
+
+    # --------------------------------------------------------
+    # UI Construction
+    # --------------------------------------------------------
+    def _build_ui(self):
+        style = ttk.Style()
+        try:
+            style.theme_use("clam")
+        except tk.TclError:
+            pass
+        style.configure("Dark.TFrame", background="#22252E")
+        style.configure("Dark.TLabel", background="#22252E", foreground="#E6E9F0", font=("Segoe UI", 9))
+        style.configure("Header.TLabel", background="#22252E", foreground="#FFFFFF", font=("Segoe UI", 10, "bold"))
+        style.configure("Dark.TButton", background="#323746", foreground="#FFFFFF", padding=5)
+        style.map("Dark.TButton", background=[("active", "#454C61")])
+        style.configure("Accent.TButton", background="#2563EB", foreground="#FFFFFF", padding=5)
+        style.map("Accent.TButton", background=[("active", "#3B82F6")])
+
+        main_frame = tk.Frame(self.root, bg="#181A20")
+        main_frame.pack(fill=tk.BOTH, expand=True)
+
+        # --- Left Side: Canvas + Playback Bar ---
+        left_frame = tk.Frame(main_frame, bg="#181A20")
+        left_frame.pack(side=tk.LEFT, fill=tk.BOTH, expand=True)
+
+        self.canvas = tk.Canvas(left_frame, bg="#181A20", highlightthickness=0)
+        self.canvas.pack(fill=tk.BOTH, expand=True)
+
+        self.play_bar = tk.Frame(left_frame, bg="#22252E", padx=10, pady=6)
+        self.play_bar.pack(fill=tk.X)
+
+        btn_row = tk.Frame(self.play_bar, bg="#22252E")
+        btn_row.pack(fill=tk.X)
+
+        self.btn_prev = ttk.Button(btn_row, text="◀ Prev (←)", style="Dark.TButton", command=self.step_backward)
+        self.btn_prev.pack(side=tk.LEFT, padx=(0, 4))
+
+        self.btn_play = ttk.Button(btn_row, text="▶ Play", style="Accent.TButton", command=self.toggle_play_solution)
+        self.btn_play.pack(side=tk.LEFT, padx=4)
+
+        self.btn_next = ttk.Button(btn_row, text="Next (→) ▶", style="Dark.TButton", command=self.step_forward)
+        self.btn_next.pack(side=tk.LEFT, padx=4)
+
+        self.sol_progress_lbl = tk.Label(
+            btn_row, text="No solution loaded", bg="#22252E", fg="#9CA3AF", font=("Consolas", 9)
+        )
+        self.sol_progress_lbl.pack(side=tk.LEFT, padx=12)
+
+        ttk.Button(btn_row, text="Reset View", style="Dark.TButton", command=self.reset_view).pack(side=tk.RIGHT)
+
+        self.sol_text = tk.Text(
+            self.play_bar, height=2, bg="#14161C", fg="#D1D5DB",
+            font=("Consolas", 10), relief=tk.FLAT, wrap=tk.WORD, state=tk.DISABLED
+        )
+        self.sol_text.pack(fill=tk.X, pady=(6, 0))
+        self.sol_text.tag_configure("done", foreground="#4ADE80")
+        self.sol_text.tag_configure("current", background="#2563EB", foreground="#FFFFFF", font=("Consolas", 10, "bold"))
+        self.sol_text.tag_configure("todo", foreground="#9CA3AF")
+
+        status_lbl = tk.Label(
+            left_frame, textvariable=self.status_var, anchor="w",
+            bg="#12141A", fg="#93C5FD", font=("Segoe UI", 9), padx=10, pady=4
+        )
+        status_lbl.pack(fill=tk.X)
+
+        # --- Right Side: Actions + Live Permutation Diagram + Controls ---
+        sidebar = tk.Frame(main_frame, bg="#22252E", width=316, padx=12, pady=12)
+        sidebar.pack(side=tk.RIGHT, fill=tk.Y)
+        sidebar.pack_propagate(False)
+
+        ttk.Label(sidebar, text="3x3 RUBIK'S CUBE", style="Header.TLabel").pack(anchor="w")
+        act_row = tk.Frame(sidebar, bg="#22252E")
+        act_row.pack(fill=tk.X, pady=(6, 8))
+        ttk.Button(act_row, text="Scramble", style="Dark.TButton", command=self.do_scramble).pack(side=tk.LEFT, expand=True, fill=tk.X, padx=(0, 3))
+        ttk.Button(act_row, text="Solve", style="Accent.TButton", command=self.do_solve).pack(side=tk.LEFT, expand=True, fill=tk.X, padx=3)
+        ttk.Button(act_row, text="Reset", style="Dark.TButton", command=self.do_reset).pack(side=tk.LEFT, expand=True, fill=tk.X, padx=(3, 0))
+
+        tk.Frame(sidebar, bg="#333847", height=1).pack(fill=tk.X, pady=6)
+
+        # Live Circular Permutation Diagram
+        ttk.Label(sidebar, text="PERMUTATION DIAGRAM", style="Header.TLabel").pack(anchor="w")
+        self.perm_canvas = tk.Canvas(
+            sidebar, width=292, height=292, bg="#D8DADE",
+            highlightthickness=1, highlightbackground="#333847"
+        )
+        self.perm_canvas.pack(pady=(6, 4))
+
+        self.perm_seq_lbl = tk.Label(
+            sidebar, text="( Solved )", bg="#22252E", fg="#E6E9F0",
+            font=("Georgia", 11, "italic"), wraplength=290
+        )
+        self.perm_seq_lbl.pack(pady=(0, 6))
+
+        tk.Frame(sidebar, bg="#333847", height=1).pack(fill=tk.X, pady=6)
+
+        ttk.Label(sidebar, text="CONTROLS", style="Header.TLabel").pack(anchor="w")
+        help_txt = (
+            "• Drag sticker: twist that layer\n"
+            "• Drag background: orbit 3D cube\n"
+            "• Mouse wheel: zoom in / out\n"
+            "• Keys f u r b l d: clockwise turn\n"
+            "• Keys F U R B L D: counter-CW turn\n"
+            "• ← / → : undo/redo or step solution\n\n"
+            "Solver: Optimized Color-Neutral LBL\n"
+            "(24-Cross • Direct Corners • Mirror OLL/PLL)"
+        )
+        tk.Label(
+            sidebar, text=help_txt, justify=tk.LEFT, anchor="nw",
+            bg="#22252E", fg="#9CA3AF", font=("Segoe UI", 8)
+        ).pack(fill=tk.BOTH, expand=True, pady=(4, 0))
+
+    # --------------------------------------------------------
+    # Live 3-Ring Permutation Diagram Renderer
+    # --------------------------------------------------------
+    def render_permutation_diagram(self):
+        c = self.perm_canvas
+        c.delete("all")
+
+        w, h = 292, 292
+        cx, cy = w * 0.5, h * 0.50
+
+        rc = 41.0
+        centers = {
+            0: (cx, cy - rc),
+            1: (cx - rc * math.cos(math.radians(30)), cy + rc * math.sin(math.radians(30))),
+            2: (cx + rc * math.cos(math.radians(30)), cy + rc * math.sin(math.radians(30))),
+        }
+
+        layer_radii = {-2: 55.0, 0: 71.0, 2: 87.0}
+        highlight_move = self.current_anim["move"] if self.current_anim is not None else self.last_move
+
+        # 1. Draw the 9 orbit rings (base gray, active slice in purple)
+        for ax in (0, 1, 2):
+            ox, oy = centers[ax]
+            for layer in (-2, 0, 2):
+                r = layer_radii[layer]
+                is_active = (
+                    highlight_move is not None
+                    and highlight_move.axis_idx == ax
+                    and layer in highlight_move.layers
+                )
+                color = "#6D5CE7" if is_active else "#A6AAB2"
+                width = 4.0 if is_active else 1.5
+                c.create_oval(ox - r, oy - r, ox + r, oy + r, outline=color, width=width)
+
+        # 2. Draw all 54 stickers as shaded 3D-style beads at exact ring intersections
+        bead_r = 6.2
+        for cubie in self.cube.cubies:
+            for normal, col_id in cubie.stickers.items():
+                fixed_ax = 0 if normal[0] != 0 else (1 if normal[1] != 0 else 2)
+                sign = normal[fixed_ax]
+                other_axes = [ax for ax in (0, 1, 2) if ax != fixed_ax]
+                ax_a, ax_b = other_axes[0], other_axes[1]
+
+                ra = layer_radii[cubie.pos[ax_a]]
+                rb = layer_radii[cubie.pos[ax_b]]
+                p1, p2 = circle_intersections(centers[ax_a], ra, centers[ax_b], rb)
+
+                d1 = math.hypot(p1[0] - cx, p1[1] - cy)
+                d2 = math.hypot(p2[0] - cx, p2[1] - cy)
+                inner_pt, outer_pt = (p1, p2) if d1 < d2 else (p2, p1)
+                px, py = inner_pt if sign > 0 else outer_pt
+
+                base_hex = COLOR_INFO[col_id][1]
+                dark_hex = shade_hex(base_hex, 0.55)
+                hi_hex = shade_hex(base_hex, 1.35) if col_id != 0 else "#FFFFFF"
+
+                c.create_oval(
+                    px - bead_r, py - bead_r, px + bead_r, py + bead_r,
+                    fill=base_hex, outline=dark_hex, width=1.4
+                )
+                c.create_oval(
+                    px - bead_r * 0.55, py - bead_r * 0.55,
+                    px - bead_r * 0.05, py - bead_r * 0.05,
+                    fill=hi_hex, outline=""
+                )
+
+        # 3. Update notation label below diagram (last 8 moves)
+        if self.history:
+            recent = " ".join(m.notation for m in self.history[-8:])
+            prefix = "… " if len(self.history) > 8 else ""
+            self.perm_seq_lbl.configure(text=f"( {prefix}{recent} )")
+        else:
+            self.perm_seq_lbl.configure(text="( Solved )")
+
+    # --------------------------------------------------------
+    # Event Bindings
+    # --------------------------------------------------------
+    def _bind_events(self):
+        self.canvas.bind("<ButtonPress-1>", self.on_mouse_down)
+        self.canvas.bind("<B1-Motion>", self.on_mouse_drag)
+        self.canvas.bind("<ButtonRelease-1>", self.on_mouse_up)
+        self.canvas.bind("<MouseWheel>", self.on_mouse_wheel)
+        self.canvas.bind("<Button-4>", lambda _e: self._zoom_by(1.08))
+        self.canvas.bind("<Button-5>", lambda _e: self._zoom_by(1 / 1.08))
+        self.canvas.bind("<Configure>", lambda _e: self.render())
+        self.root.bind("<Key>", self.on_key_press)
+
+    def _zoom_by(self, factor):
+        self.zoom = max(0.45, min(2.4, self.zoom * factor))
+        self.render()
+
+    def on_mouse_wheel(self, event):
+        self._zoom_by(1.08 if event.delta > 0 else (1 / 1.08))
+
+    def on_mouse_down(self, event):
+        self.canvas.focus_set()
+        self.drag_start = (event.x, event.y)
+        self.drag_last = (event.x, event.y)
+
+        hit = None
+        for poly_pts, cubie, normal in self.rendered_stickers:
+            if point_in_convex_quad(event.x, event.y, poly_pts):
+                hit = (cubie, normal)
+                break
+
+        if hit is not None:
+            self.drag_mode = "slice"
+            self.drag_cubie, self.drag_normal = hit
+        else:
+            self.drag_mode = "orbit"
+
+    def on_mouse_drag(self, event):
+        if self.drag_mode == "orbit":
+            dx = event.x - self.drag_last[0]
+            dy = event.y - self.drag_last[1]
+            self.drag_last = (event.x, event.y)
+            sens = 0.0085
+            rot = rot_matrix(1, dx * sens) @ rot_matrix(0, dy * sens)
+            self.view_rot = orthonormalize(rot @ self.view_rot)
+            self.render()
+
+        elif self.drag_mode == "slice":
+            if self.current_anim is not None:
+                return
+            dx = event.x - self.drag_start[0]
+            dy = event.y - self.drag_start[1]
+            if math.hypot(dx, dy) < 18:
+                return
+
+            n_vec = np.array(self.drag_normal, dtype=np.float64)
+            normal_axis = int(np.argmax(np.abs(n_vec)))
+            tangent_axes = [ax for ax in (0, 1, 2) if ax != normal_axis]
+
+            drag_2d = np.array([dx, dy], dtype=np.float64)
+            drag_2d /= np.linalg.norm(drag_2d)
+
+            best_dot = -1.0
+            best_move_dir = None
+            for ax in tangent_axes:
+                t_local = np.zeros(3, dtype=np.float64)
+                t_local[ax] = 1.0
+                t_cam = self.view_rot @ t_local
+                t_2d = np.array([t_cam[0], -t_cam[1]], dtype=np.float64)
+                norm_2d = np.linalg.norm(t_2d)
+                if norm_2d < 1e-6:
+                    continue
+                t_2d /= norm_2d
+                dot_val = float(np.dot(drag_2d, t_2d))
+                if abs(dot_val) > best_dot:
+                    best_dot = abs(dot_val)
+                    best_move_dir = t_local if dot_val >= 0 else -t_local
+
+            if best_move_dir is not None:
+                omega = np.cross(n_vec, best_move_dir)
+                rot_axis = int(np.argmax(np.abs(omega)))
+                steps_ccw = 1 if omega[rot_axis] > 0 else -1
+                coord = self.drag_cubie.pos[rot_axis]
+                mv = layer_move_from_drag(rot_axis, coord, steps_ccw)
+                self.clear_solution()
+                self.enqueue_moves([mv], record_history=True)
+                self.status_var.set(f"Move: {mv.notation}")
+
+            self.drag_mode = None
+
+    def on_mouse_up(self, _event):
+        self.drag_mode = None
+
+    def on_key_press(self, event):
+        if event.keysym == "Left":
+            self.step_backward()
+            return
+        if event.keysym == "Right":
+            self.step_forward()
+            return
+
+        ch = event.char
+        if not ch:
+            return
+
+        if ch in "furbld":
+            self.apply_notation_string(ch.upper())
+        elif ch in "FURBLD":
+            self.apply_notation_string(ch + "'")
+
+    # --------------------------------------------------------
+    # Actions
+    # --------------------------------------------------------
+    def reset_view(self):
+        self.view_rot = self._default_view_rot()
+        self.zoom = 1.0
+        self.render()
+
+    def do_reset(self):
+        self.stop_playback()
+        self.anim_queue.clear()
+        self.current_anim = None
+        self.cube.reset()
+        self.history.clear()
+        self.redo_stack.clear()
+        self.last_move = None
+        self.clear_solution()
+        self.status_var.set("Cube reset to solved state.")
+        self.render()
+
+    def do_scramble(self):
+        self.stop_playback()
+        self.clear_solution()
+        moves = generate_scramble()
+        self.enqueue_moves(moves, record_history=True)
+        self.status_var.set(f"Scramble ({len(moves)} moves): " + " ".join(m.notation for m in moves))
+
+    def apply_notation_string(self, text):
+        try:
+            moves = parse_move_sequence(text)
+        except ValueError as exc:
+            messagebox.showwarning("Invalid Move Notation", str(exc))
+            return
+        if not moves:
+            return
+        self.stop_playback()
+        self.clear_solution()
+        self.enqueue_moves(moves, record_history=True)
+        self.status_var.set("Applied: " + " ".join(m.notation for m in moves))
+
+    # --------------------------------------------------------
+    # Solver & Playback
+    # --------------------------------------------------------
+    def clear_solution(self):
+        self.stop_playback()
+        self.solution_moves = []
+        self.solution_idx = 0
+        self._refresh_solution_display()
+
+    def do_solve(self):
+        if self.current_anim is not None or self.anim_queue:
+            self.status_var.set("Wait for current animation to finish before solving.")
+            return
+        self.stop_playback()
+        try:
+            moves, method = solve_cube(self.cube)
+        except RuntimeError as exc:
+            messagebox.showwarning("Solver", str(exc))
+            return
+
+        self.solution_moves = moves
+        self.solution_idx = 0
+        self._refresh_solution_display()
+        self.status_var.set(f"{method} — Press ▶ Play or → to step through.")
+
+    def _refresh_solution_display(self):
+        self.sol_text.configure(state=tk.NORMAL)
+        self.sol_text.delete("1.0", tk.END)
+        if not self.solution_moves:
+            self.sol_progress_lbl.configure(text="No solution loaded")
+        else:
+            self.sol_progress_lbl.configure(
+                text=f"Step {self.solution_idx} / {len(self.solution_moves)}"
+            )
+            for i, mv in enumerate(self.solution_moves):
+                tag = "done" if i < self.solution_idx else ("current" if i == self.solution_idx else "todo")
+                self.sol_text.insert(tk.END, mv.notation + " ", tag)
+        self.sol_text.configure(state=tk.DISABLED)
+
+    def toggle_play_solution(self):
+        if not self.solution_moves:
+            self.do_solve()
+            if not self.solution_moves:
+                return
+        if self.is_playing_solution:
+            self.stop_playback()
+        else:
+            if self.solution_idx >= len(self.solution_moves):
+                return
+            self.is_playing_solution = True
+            self.btn_play.configure(text="⏸ Pause")
+            self._play_next_solution_step()
+
+    def stop_playback(self):
+        self.is_playing_solution = False
+        if self.play_after_id is not None:
+            self.root.after_cancel(self.play_after_id)
+            self.play_after_id = None
+        if hasattr(self, "btn_play"):
+            self.btn_play.configure(text="▶ Play")
+
+    def _play_next_solution_step(self):
+        if not self.is_playing_solution:
+            return
+        if self.solution_idx >= len(self.solution_moves):
+            self.stop_playback()
+            self.status_var.set("Solved!")
+            return
+        if self.current_anim is not None or self.anim_queue:
+            self.play_after_id = self.root.after(40, self._play_next_solution_step)
+            return
+
+        mv = self.solution_moves[self.solution_idx]
+        self.solution_idx += 1
+        self._refresh_solution_display()
+        self.enqueue_moves([mv], record_history=True, callback=self._schedule_next_play)
+
+    def _schedule_next_play(self):
+        if self.is_playing_solution:
+            self.play_after_id = self.root.after(60, self._play_next_solution_step)
+
+    def step_forward(self):
+        if self.current_anim is not None or self.anim_queue:
+            return
+        if self.solution_moves:
+            if self.solution_idx < len(self.solution_moves):
+                mv = self.solution_moves[self.solution_idx]
+                self.solution_idx += 1
+                self._refresh_solution_display()
+                self.enqueue_moves([mv], record_history=True)
+            return
+        if self.redo_stack:
+            mv = self.redo_stack.pop()
+            self.enqueue_moves([mv], record_history=True, keep_redo=True)
+            self.status_var.set(f"Redo: {mv.notation}")
+
+    def step_backward(self):
+        if self.current_anim is not None or self.anim_queue:
+            return
+        if self.solution_moves:
+            if self.solution_idx > 0:
+                self.stop_playback()
+                self.solution_idx -= 1
+                mv = self.solution_moves[self.solution_idx].inverse()
+                self._refresh_solution_display()
+                self.enqueue_moves([mv], record_history=True)
+            return
+        if self.history:
+            last_mv = self.history.pop()
+            self.redo_stack.append(last_mv)
+            self.enqueue_moves([last_mv.inverse()], record_history=False, keep_redo=True)
+            self.status_var.set(f"Undo: {last_mv.notation}")
+
+    # --------------------------------------------------------
+    # Animation Queue & Frame Loop
+    # --------------------------------------------------------
+    def enqueue_moves(self, moves, record_history=True, callback=None, keep_redo=False):
+        if not keep_redo and record_history:
+            self.redo_stack.clear()
+        for i, mv in enumerate(moves):
+            cb = callback if i == len(moves) - 1 else None
+            self.anim_queue.append((mv, record_history, cb))
+
+    def _tick(self):
+        now = time.perf_counter()
+        dt = 0.016 if self.last_frame_ms is None else min(0.05, now - self.last_frame_ms)
+        self.last_frame_ms = now
+
+        needs_render = False
+
+        if self.current_anim is None and self.anim_queue:
+            mv, rec, cb = self.anim_queue.popleft()
+            self.current_anim = {
+                "move": mv,
+                "elapsed": 0.0,
+                "duration": ANIMATION_DURATION,
+                "record": rec,
+                "cb": cb,
+            }
+            needs_render = True
+
+        if self.current_anim is not None:
+            self.current_anim["elapsed"] += dt
+            needs_render = True
+            if self.current_anim["elapsed"] >= self.current_anim["duration"]:
+                mv = self.current_anim["move"]
+                rec = self.current_anim["record"]
+                cb = self.current_anim["cb"]
+                self.current_anim = None
+                self.cube.apply_move(mv)
+                self.last_move = mv
+                if rec:
+                    self.history.append(mv)
+                if cb:
+                    cb()
+
+        if needs_render:
+            self.render()
+
+        self.root.after(16, self._tick)
+
+    # --------------------------------------------------------
+    # 3D Software Renderer (Painter's Algorithm + Hit-Testing)
+    # --------------------------------------------------------
+    def render(self):
+        self.canvas.delete("all")
+        w = self.canvas.winfo_width()
+        h = self.canvas.winfo_height()
+        if w < 10 or h < 10:
+            w, h = 800, 650
+
+        scale = 1.0 / 3.0
+        cam_dist = 5.2
+        focal = min(w, h) * 1.45 * self.zoom
+        cx, cy = w * 0.5, h * 0.5
+
+        anim_rot = None
+        anim_axis = -1
+        anim_layers = frozenset()
+        if self.current_anim is not None:
+            mv = self.current_anim["move"]
+            t = min(1.0, self.current_anim["elapsed"] / self.current_anim["duration"])
+            t = t * t * (3.0 - 2.0 * t)  # Smoothstep easing
+            anim_rot = rot_matrix(mv.axis_idx, mv.angle * t)
+            anim_axis = mv.axis_idx
+            anim_layers = mv.layers
+
+        draw_list = []
+        cam_pos = np.array([0.0, 0.0, cam_dist], dtype=np.float64)
+
+        for cubie in self.cube.cubies:
+            is_moving = anim_rot is not None and (cubie.pos[anim_axis] in anim_layers)
+            mat = (self.view_rot @ anim_rot) if is_moving else self.view_rot
+            base = np.array(cubie.pos, dtype=np.float64) * scale
+
+            for normal, col_id in cubie.stickers.items():
+                n_vec = np.array(normal, dtype=np.float64)
+                n_cam = mat @ n_vec
+
+                face_center_local = base + n_vec * scale
+                face_center_cam = mat @ face_center_local
+
+                if float(np.dot(n_cam, cam_pos - face_center_cam)) <= 0.0:
+                    continue
+
+                ax = int(np.argmax(np.abs(n_vec)))
+                t1 = np.zeros(3, dtype=np.float64)
+                t2 = np.zeros(3, dtype=np.float64)
+                t1[(ax + 1) % 3] = 1.0
+                t2[(ax + 2) % 3] = 1.0
+
+                ndotl = max(0.0, float(np.dot(n_cam, self.light_dir)))
+                fill_hex = shade_hex(COLOR_INFO[col_id][1], 0.72 + 0.28 * ndotl)
+
+                for is_sticker, inset, f_col, o_col in (
+                    (False, 0.99, "#111318", "#0A0B0E"),
+                    (True,  0.86, fill_hex,  "#111318"),
+                ):
+                    s = inset * scale
+                    corners_local = (
+                        face_center_local - t1 * s - t2 * s,
+                        face_center_local + t1 * s - t2 * s,
+                        face_center_local + t1 * s + t2 * s,
+                        face_center_local - t1 * s + t2 * s,
+                    )
+                    pts_2d = []
+                    z_sum = 0.0
+                    for pt in corners_local:
+                        p_cam = mat @ pt
+                        z_sum += p_cam[2]
+                        denom = max(0.1, cam_dist - p_cam[2])
+                        sx = cx + (p_cam[0] * focal) / denom
+                        sy = cy - (p_cam[1] * focal) / denom
+                        pts_2d.append((sx, sy))
+
+                    avg_z = z_sum * 0.25 + (0.001 if is_sticker else 0.0)
+                    draw_list.append((avg_z, is_sticker, pts_2d, f_col, o_col, cubie, normal))
+
+        draw_list.sort(key=lambda item: item[0])
+
+        hit_stickers = []
+        for _z, is_sticker, pts_2d, f_col, o_col, cubie, normal in draw_list:
+            flat = [coord for xy in pts_2d for coord in xy]
+            self.canvas.create_polygon(
+                flat, fill=f_col, outline=o_col, width=1 if is_sticker else 2
+            )
+            if is_sticker:
+                hit_stickers.append((pts_2d, cubie, normal))
+
+        self.rendered_stickers = list(reversed(hit_stickers))
+        self.render_permutation_diagram()
+
+
+if __name__ == "__main__":
+    root = tk.Tk()
+    app = CubeSolverApp(root)
+    root.mainloop()
