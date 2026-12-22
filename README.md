@@ -28,8 +28,11 @@ Next, I switched to Tkinter desktop GUI because I noticed MatLab wasnt the right
 Onto the longest/hardest part of the build, the cube solving feature.
 If you haven't noticed by now Rubik's cubes are Liner algebra, here's how : 
 * **Cubelets as 3D Vectors:** Placing the origin at the fixed center core gives every cubie a 3D coordinate vector with integer entries (such as $\{-1, 0, 1\}^3$ or $\{-2, 0, +2\}^3$ in our engine). Taking the Manhattan norm of a cubie's position vector even classifies its type automatically `1` for centers, `2` for edges, and `3` for corners.
+![Cubies as 3D vectors](docs/cubie-vectors.svg)
 * **Colors & Sticker Normals as Basis Vectors:** Because the six center pieces never leave their axes, each face direction maps directly to a unit basis vector ($\pm \mathbf{e}_x, \pm \mathbf{e}_y, \pm \mathbf{e}_z$).
+![Face normals as basis vectors](docs/face-normals.svg)
 * **Moves as Matrix Multiplications:** Every 90° face turn is simply a 3D rotation matrix around an axis. Selecting a layer boils down to checking coordinates along the turn's axis (a dot product), and turning the layer multiplies each selected cubie's position and sticker vectors by an exact integer rotation matrix in $SO(3, \mathbb{Z})$—guaranteeing zero floating-point drift no matter how many turns you make.
+![U turn as a rotation matrix](docs/layer-rotation.svg)
 
 So a cube is solved when every cubie's rotated sticker directions match their home face orientations. With that in mind it was now my turn to have a crack at solving it.
 While building the solver, I first tried solving the cube from scratch using **exact 3D math and `if/else` statments ** through the **Layer-by-Layer (LBL) macros** method (Cross → Bottom Corners → Middle Edges → Top Cross → OLL → PLL). I managed to solve it, but it wasnt effective, it took on average around **120-145 moves ** to solve a random scramble.
