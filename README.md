@@ -78,3 +78,7 @@ pip install numpy opencv-python kociemba
 ```bash
 python cube_scanner_solver.py
 ```
+
+# Video demonstration
+
+https://github.com/user-attachments/assets/4217b980-d09a-429f-bb69-e68dbc53c450
