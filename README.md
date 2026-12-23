@@ -21,18 +21,28 @@ Optimal 3×3 Solver: Generate random 20-move scrambles or scan your own cube, th
 
 # The process
 
-I started of by building a Numpy cube enviromment. Then, I added a 3D Matplotlib vizualizer to the code. To this point users could only play around with the cube by clicking and draging it. But random scramble and solve features where non existent.
+I started off by building a NumPy cube environment. Then I added a 3D Matplotlib visualizer. At that point, users could only play around with the cube by clicking and dragging it. Random scramble and solve features didn't exist yet.
 
-Next, I switched to Tkinter desktop GUI because I noticed MatLab wasnt the right tool for my project. Then, I started working on a random scramble feature. I used libraries "random" and "re" to select randomly select a face of the cube and a apply a turn modifier. "tkinter" and "tkinter.ttk" renders the Scramble button and schedules the 60 FPS animation loop "(root.after(16, self._tick))".
+Next, I switched to a Tkinter desktop GUI because I noticed Matplotlib wasn't the right tool for my project. Then I started working on a random scramble feature. I used the `random` library to pick a face and a turn modifier, and `re` to parse the move notation. `tkinter` and `tkinter.ttk` render the Scramble button and schedule the 60 FPS animation loop (`root.after(16, self._tick)`).
 
-Onto the longest/hardest part of the build, the cube solving feature.
-If you haven't noticed by now Rubik's cubes are Liner algebra, here's how : 
-* **Cubelets as 3D Vectors:** Picture the middle of the cube as point (0, 0, 0). each cubie gets an integer position (x, y, z). The number of nonzero coordinates gives its type: `1` for a center, `2` for an edge, `3` for a corner.![Cubies as 3D vectors](cubie-vectors.svg)
-* **Every sticker are direction vectors :** Each sticker points like an arrow: up, down, left, right, front or back. So each direction has a fixed home color.($\pm \mathbf{e}_x, \pm \mathbf{e}_y, \pm \mathbf{e}_z$).
-* ![Face normals as basis vectors](face-normals.svg)
-* **Moves as Matrix Multiplications:** Every 90° face turn is simply a 3D rotation matrix around an axis. The program then multiplies those positions and sticker normals by a 3×3 matrix that rotates them 90°.![U turn as a rotation matrix](layer-rotation.svg)
+On to the longest and hardest part of the build: solving the cube. If you haven't noticed by now, Rubik's Cubes are linear algebra. Here's how:
 
-So a cube is solved when every cubie's rotated sticker directions match their home face orientations. With that in mind it was now my turn to have a crack at solving it.
-While building the solver, I first tried solving the cube from scratch using **exact 3D math and `if/else` statments** through the **Layer-by-Layer (LBL) macros** method (Cross → Bottom Corners → Middle Edges → Top Cross → OLL → PLL). I managed to solve it, but it wasnt effective, it took on average around **120-145 moves** to solve a random scramble.
+* **Cubies as 3D vectors:** Picture the middle of the cube as point (0, 0, 0). Each cubie gets an integer position (x, y, z). The number of nonzero coordinates gives its type: `1` for a center, `2` for an edge, `3` for a corner.
 
-In the final version, I switched to the **`kociemba` library** (Herbert Kociemba's Two-Phase Algorithm) as the primary solver. Instead of chaining hard coded if statements, Kociemba uses group-theoretic subgroup reduction ($G \to H \to \{e\}$) with IDA* search and pruning tables to solve **any** 3×3 cube random scramble in **20 moves or fewer** in milliseconds.
+  ![Cubies as 3D vectors](cubie-vectors.svg)
+
+* **Stickers as direction vectors:** Each sticker points like an arrow: up, down, left, right, front or back ($\pm \mathbf{e}_x, \pm \mathbf{e}_y, \pm \mathbf{e}_z$). Face turns never move the six centers, so each direction has a fixed home color.
+
+  ![Face normals as basis vectors](face-normals.svg)
+
+* **Moves as matrix multiplications:** A dot product selects the layer to turn. The program then multiplies those positions and sticker directions by a 3×3 matrix that rotates them 90°. It contains only -1, 0 and 1, so rounding errors never build up.
+
+  ![U turn as a rotation matrix](layer-rotation.svg)
+
+So the cube is solved when every sticker points back to its home direction. With that in mind, it was my turn to have a crack at solving it. I first tried from scratch using exact 3D math and `if/else` statements with the **Layer-by-Layer (LBL)** method (Cross → Bottom Corners → Middle Edges → Top Cross → rest of OLL → PLL). It worked, but it wasn't efficient: it averaged **120-145 moves** per random scramble.
+
+In the final version, I switched to the **`kociemba` library** (Herbert Kociemba's Two-Phase Algorithm) as the primary solver. Instead of chaining hard-coded if statements, it solves any 3×3 scramble in milliseconds, typically in around 20 moves.
+
+To connect the simulator to a physical cube, I built a live webcam scanner with **OpenCV** (`cv2.VideoCapture(0)`). It overlays a centered 3×3 grid on the video and takes the median color from the inner patch of each cell. After a few tests, I noticed that the scanner worked fine under the right circumstances, but scanning all six sides was still slow. Low-quality webcams and poor lighting also made it mix up colors.
+
+So you can always enter a cube, even in poor lighting, I added a manual entry feature. It's pretty straightforward and takes a few minutes to fill out.
