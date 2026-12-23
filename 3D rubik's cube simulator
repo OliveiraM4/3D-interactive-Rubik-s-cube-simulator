@@ -3,7 +3,7 @@ import random
 import re
 import time
 import tkinter as tk
-from collections import deque
+from collections import Counter, deque
 from tkinter import messagebox, ttk
 import numpy as np
 
@@ -41,7 +41,7 @@ FACE_DEFS = {
 
 FACE_TO_COLOR_ID = {face: info[2] for face, info in FACE_DEFS.items()}
 
-ANIMATION_DURATION = 0.06
+ANIMATION_DURATION = 0.1
 
 SCAN_FACE_ORDER = [
     ("U", "White center  (Green on Bottom/Front)"),
@@ -633,6 +633,232 @@ def solve_cube(cube, move_history):
     )
 
 
+COLOR_CHAR_TO_FACE = {"W": "U", "Y": "D", "G": "F", "B": "B", "O": "L", "R": "R"}
+FACE_TO_HEX = {
+    "U": "#FFFFFF",  # White
+    "D": "#FFD500",  # Yellow
+    "F": "#009B48",  # Green
+    "B": "#0046AD",  # Blue
+    "L": "#FF5800",  # Orange
+    "R": "#B71234",  # Red
+}
+FACE_TO_CHAR = {"U": "W", "D": "Y", "F": "G", "B": "B", "L": "O", "R": "R"}
+
+NET_LAYOUT = [
+    ("L", 0, 1, "Orange (L)"),
+    ("F", 1, 0, "Green (F)"),
+    ("U", 1, 1, "White (U)"),
+    ("B", 1, 2, "Blue (B)"),
+    ("R", 2, 1, "Red (R)"),
+    ("D", 3, 1, "Yellow (D)"),
+]
+
+
+class ManualCubeEntryDialog(tk.Toplevel):
+
+    def __init__(self, parent, on_submit):
+        super().__init__(parent)
+        self.title("Manual Cube Entry — Sticker by Sticker")
+        self.configure(bg="#181A20")
+        self.resizable(False, False)
+        self.transient(parent)
+        self.grab_set()
+
+        self.on_submit = on_submit
+
+        # 54-slot typing sequence following the visual map (top-to-bottom, left-to-right)
+        self.slots = [
+            (face, r, c)
+            for face, _, _, _ in NET_LAYOUT
+            for r in range(3)
+            for c in range(3)
+        ]
+
+        # Pre-fill center stickers so the user can orient their physical cube easily
+        self.stickers = {slot: None for slot in self.slots}
+        for face, _, _, _ in NET_LAYOUT:
+            self.stickers[(face, 1, 1)] = FACE_TO_CHAR[face]
+
+        self.cursor = 0
+        self.rect_to_slot = {}
+
+        self._build_ui()
+        self._draw_net()
+        self.bind("<Key>", self._on_key)
+        self.focus_force()
+
+    def _build_ui(self):
+        top = tk.Frame(self, bg="#22252E", padx=14, pady=10)
+        top.pack(fill=tk.X)
+
+        tk.Label(
+            top,
+            text="Type color keys:  W (White)  Y (Yellow)  G (Green)  B (Blue)  O (Orange)  R (Red)",
+            bg="#22252E", fg="#FFFFFF", font=("Segoe UI", 9, "bold"),
+        ).pack(anchor="w")
+        tk.Label(
+            top,
+            text="Backspace: undo  •  Click any sticker on the map to jump  •  Enter: load into 3D cube",
+            bg="#22252E", fg="#9CA3AF", font=("Segoe UI", 8),
+        ).pack(anchor="w", pady=(2, 0))
+
+        # 2D Unfolded Net Canvas
+        self.cell = 34
+        self.gap = 3
+        self.face_pad = 8
+        face_px = 3 * self.cell + 2 * self.gap + self.face_pad
+        canvas_w = 3 * face_px + 30
+        canvas_h = 4 * face_px + 30
+
+        self.net_canvas = tk.Canvas(
+            self, width=canvas_w, height=canvas_h, bg="#181A20", highlightthickness=0
+        )
+        self.net_canvas.pack(padx=12, pady=10)
+        self.net_canvas.bind("<Button-1>", self._on_canvas_click)
+
+        # Live sticker count bar
+        self.count_lbl = tk.Label(
+            self, text="", bg="#181A20", fg="#93C5FD", font=("Consolas", 9)
+        )
+        self.count_lbl.pack(pady=(0, 6))
+
+        # Action buttons
+        btn_bar = tk.Frame(self, bg="#22252E", padx=12, pady=8)
+        btn_bar.pack(fill=tk.X)
+
+        ttk.Button(btn_bar, text="Clear All", style="Dark.TButton", command=self._clear_all).pack(side=tk.LEFT)
+        ttk.Button(btn_bar, text="Fill Solved", style="Dark.TButton", command=self._fill_solved).pack(side=tk.LEFT, padx=6)
+        ttk.Button(btn_bar, text="Cancel", style="Dark.TButton", command=self.destroy).pack(side=tk.RIGHT)
+        ttk.Button(btn_bar, text="Load into 3D Cube", style="Accent.TButton", command=self._submit).pack(side=tk.RIGHT, padx=(0, 6))
+
+    def _draw_net(self):
+        c = self.net_canvas
+        c.delete("all")
+        self.rect_to_slot.clear()
+
+        face_px = 3 * self.cell + 2 * self.gap + self.face_pad
+        margin_x, margin_y = 15, 15
+        active_slot = self.slots[self.cursor] if self.cursor < len(self.slots) else None
+
+        for face, fr, fc, _label in NET_LAYOUT:
+            fx = margin_x + fc * face_px
+            fy = margin_y + fr * face_px
+            inner = 3 * self.cell + 2 * self.gap
+
+            # Dark grey backing frame behind each 3x3 face (like the reference image)
+            c.create_rectangle(
+                fx - 3, fy - 3, fx + inner + 3, fy + inner + 3,
+                fill="#3E4046", outline="#26282D", width=2
+            )
+
+            for r in range(3):
+                for col in range(3):
+                    slot = (face, r, col)
+                    x0 = fx + col * (self.cell + self.gap)
+                    y0 = fy + r * (self.cell + self.gap)
+                    x1, y1 = x0 + self.cell, y0 + self.cell
+
+                    ch = self.stickers[slot]
+                    fill = FACE_TO_HEX[COLOR_CHAR_TO_FACE[ch]] if ch else "#252830"
+                    is_active = (slot == active_slot)
+
+                    outline = "#38BDF8" if is_active else "#181A20"
+                    width = 3 if is_active else 1
+
+                    rect_id = c.create_rectangle(
+                        x0, y0, x1, y1, fill=fill, outline=outline, width=width
+                    )
+                    self.rect_to_slot[rect_id] = slot
+
+                    # Show letter inside sticker (or '?' on the active empty cell)
+                    txt = ch if ch else ("?" if is_active else "")
+                    if txt:
+                        txt_col = "#111318" if ch in ("W", "Y") else "#FFFFFF"
+                        c.create_text(
+                            (x0 + x1) / 2, (y0 + y1) / 2,
+                            text=txt, fill=txt_col, font=("Segoe UI", 9, "bold")
+                        )
+
+        self._update_counts()
+
+    def _update_counts(self):
+        counts = Counter(v for v in self.stickers.values() if v is not None)
+        parts = [f"{ch}:{counts.get(ch, 0)}/9" for ch in ("W", "Y", "G", "B", "O", "R")]
+        filled = sum(counts.values())
+        self.count_lbl.configure(text=f"Filled {filled}/54   |   " + "  ".join(parts))
+
+    def _on_canvas_click(self, event):
+        items = self.net_canvas.find_overlapping(event.x, event.y, event.x, event.y)
+        for item_id in items:
+            if item_id in self.rect_to_slot:
+                self.cursor = self.slots.index(self.rect_to_slot[item_id])
+                self._draw_net()
+                break
+
+    def _on_key(self, event):
+        if event.keysym == "BackSpace":
+            if self.cursor > 0:
+                self.cursor -= 1
+            self.stickers[self.slots[self.cursor]] = None
+            self._draw_net()
+            return
+        if event.keysym == "Return":
+            self._submit()
+            return
+        if event.keysym == "Escape":
+            self.destroy()
+            return
+        if event.keysym == "Left" and self.cursor > 0:
+            self.cursor -= 1
+            self._draw_net()
+            return
+        if event.keysym == "Right" and self.cursor < len(self.slots) - 1:
+            self.cursor += 1
+            self._draw_net()
+            return
+
+        ch = event.char.upper()
+        if ch in COLOR_CHAR_TO_FACE and self.cursor < len(self.slots):
+            self.stickers[self.slots[self.cursor]] = ch
+            if self.cursor < len(self.slots) - 1:
+                self.cursor += 1
+            self._draw_net()
+
+    def _clear_all(self):
+        for slot in self.slots:
+            self.stickers[slot] = None
+        for face, _, _, _ in NET_LAYOUT:
+            self.stickers[(face, 1, 1)] = FACE_TO_CHAR[face]
+        self.cursor = 0
+        self._draw_net()
+
+    def _fill_solved(self):
+        for face, r, col in self.slots:
+            self.stickers[(face, r, col)] = FACE_TO_CHAR[face]
+        self.cursor = len(self.slots) - 1
+        self._draw_net()
+
+    def _submit(self):
+        missing = sum(1 for v in self.stickers.values() if v is None)
+        if missing > 0:
+            messagebox.showwarning(
+                "Incomplete Cube",
+                f"Please fill all 54 stickers before loading ({missing} remaining).",
+                parent=self,
+            )
+            return
+
+        # Export in Kociemba's 54-char URFDLB order
+        cube_str = "".join(
+            COLOR_CHAR_TO_FACE[self.stickers[(face, r, col)]]
+            for face in "URFDLB"
+            for r in range(3)
+            for col in range(3)
+        )
+        self.on_submit(cube_str)
+        self.destroy()
+
+
 class CubeSolverApp:
     def __init__(self, root):
         self.root = root
@@ -673,7 +899,7 @@ class CubeSolverApp:
         self.play_after_id = None
 
         self.status_var = tk.StringVar(
-            value="Drag faces to twist layers • Drag outside to rotate 3D view • Use Scan Webcam to load a real cube"
+            value="Drag faces to twist layers • Drag outside to rotate 3D view • Use Scan Webcam or Manual Entry"
         )
 
         self._build_ui()
@@ -760,6 +986,10 @@ class CubeSolverApp:
 
         ttk.Button(
             sidebar, text="Scan Cube with Webcam", style="Scan.TButton", command=self.do_scan_webcam
+        ).pack(fill=tk.X, pady=(0, 5))
+
+        ttk.Button(
+            sidebar, text="Manual Entry (2D Map)", style="Dark.TButton", command=self.do_manual_entry
         ).pack(fill=tk.X, pady=(0, 6))
 
         tk.Frame(sidebar, bg="#333847", height=1).pack(fill=tk.X, pady=5)
@@ -869,7 +1099,7 @@ class CubeSolverApp:
         elif self.cube.is_solved():
             self.perm_seq_lbl.configure(text="( Solved )")
         else:
-            self.perm_seq_lbl.configure(text="( Scanned State )")
+            self.perm_seq_lbl.configure(text="( Custom State )")
 
     def _bind_events(self):
         self.canvas.bind("<ButtonPress-1>", self.on_mouse_down)
@@ -1001,6 +1231,27 @@ class CubeSolverApp:
         moves = generate_scramble()
         self.enqueue_moves(moves, record_history=True)
         self.status_var.set(f"Scramble ({len(moves)} moves): " + " ".join(m.notation for m in moves))
+
+    def do_manual_entry(self):
+        self.stop_playback()
+        ManualCubeEntryDialog(self.root, on_submit=self._load_cube_string)
+
+    def _load_cube_string(self, cube_str):
+        self.anim_queue.clear()
+        self.current_anim = None
+        self.history.clear()
+        self.redo_stack.clear()
+        self.last_move = None
+        self.clear_solution()
+        self.cube.load_from_kociemba_string(cube_str)
+        self.render()
+
+        ok, msg = self.cube.validate()
+        if ok:
+            self.status_var.set("Manual cube loaded! Press Solve to compute optimal moves.")
+        else:
+            self.status_var.set("Manual cube loaded with sticker count warning.")
+            messagebox.showwarning("Manual Entry Validation Warning", msg)
 
     def do_scan_webcam(self):
         self.stop_playback()
