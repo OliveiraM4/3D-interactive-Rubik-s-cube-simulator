@@ -45,4 +45,42 @@ In the final version, I switched to the **`kociemba` library** (Herbert Kociemba
 
 To connect the simulator to a physical cube, I built a live webcam scanner with **OpenCV** (`cv2.VideoCapture(0)`). It overlays a centered 3×3 grid on the video and takes the median color from the inner patch of each cell. After a few tests, I noticed that the scanner worked fine under the right circumstances, but scanning all six sides was still slow. Low-quality webcams and poor lighting also made it mix up colors.
 
-So you can always enter a cube, even in poor lighting, I added a manual entry feature. It's pretty straightforward and takes a few minutes to fill out.
+To guarantee you can always enter a cube even in poor lighting, I added a manual entry feature. It's pretty straightforward and takes a few minutes to fill out.
+
+## How to run the project
+
+### Prerequisites
+Make sure you have **Python 3.8+** installed 
+
+### 1. Clone the Repository
+```bash
+git clone [https://github.com/your-username/your-repo-name.git](https://github.com/your-username/your-repo-name.git)
+cd your-repo-name
+```
+
+### 2. (Optional) Create a Virtual Environment
+```bash
+python -m venv venv
+
+# Windows
+venv\Scripts\activate
+
+# macOS / Linux
+source venv/bin/activate
+```
+
+### 3. Install Dependencies
+Install the core libraries required for the 3D simulator, webcam scanner, and Kociemba solver:
+```bash
+pip install numpy opencv-python kociemba
+```
+
+*(Optional)* To enable **YOLO Instance Segmentation** for sticker detection, also install `ultralytics` and point `YOLO_MODEL_PATH` at the top of the script to your `.pt` weights file (without it, the scanner automatically falls back to the filtered 3×3 grid):
+```bash
+pip install ultralytics
+```
+
+### 4. Launch the App
+```bash
+python cube_scanner_solver.py
+```
