@@ -54,10 +54,9 @@ Make sure you have **Python 3.8+** installed
 
 ### 1. Clone the Repository
 ```bash
-git clone [https://github.com/your-username/your-repo-name.git](https://github.com/your-username/your-repo-name.git)
-cd your-repo-name
+git clone https://github.com/pedroavelino02032007-sys/3D-interactive-Rubik-s-cube-simulator.git
+cd 3D-interactive-Rubik-s-cube-simulator
 ```
-
 ### 2. (Optional) Create a Virtual Environment
 ```bash
 python -m venv venv
