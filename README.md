@@ -73,12 +73,6 @@ Install the core libraries required for the 3D simulator, webcam scanner, and Ko
 ```bash
 pip install numpy opencv-python kociemba
 ```
-
-*(Optional)* To enable **YOLO Instance Segmentation** for sticker detection, also install `ultralytics` and point `YOLO_MODEL_PATH` at the top of the script to your `.pt` weights file (without it, the scanner automatically falls back to the filtered 3×3 grid):
-```bash
-pip install ultralytics
-```
-
 ### 4. Launch the App
 ```bash
 python cube_scanner_solver.py
